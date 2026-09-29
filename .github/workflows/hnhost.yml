@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: '0 22 * * *'  # 北京时间 06:00
   workflow_dispatch:
+    inputs:
+      test_proxy_only:
+        description: '仅测试代理连通性（不执行续期）'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,6 +32,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: private-scripts/hnhost/requirements.txt
 
       - name: 安装依赖
         run: pip install -r private-scripts/hnhost/requirements.txt
@@ -37,49 +45,188 @@ jobs:
           chmod +x /tmp/sing-box
           /tmp/sing-box version | head -1
 
-      - name: 启动 VLESS 代理并执行续期
+      - name: 启动代理并执行续期
         env:
+          SINGBOX_CONFIG: ${{ secrets.SINGBOX_CONFIG }}
+          PROXY_NODE: ${{ secrets.PROXY_NODE }}
           DISCORD_TOKENS: ${{ secrets.DISCORD_TOKENS }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           PROXY_PORT: "1080"
+          TEST_PROXY_ONLY: ${{ inputs.test_proxy_only || 'false' }}
         run: |
-          cat > /tmp/sb-config.json << 'EOF'
-          {
-            "log": { "level": "info" },
-            "inbounds": [
-              { "type": "socks", "listen": "127.0.0.1", "listen_port": 1080 }
-            ],
-            "outbounds": [
-              {
-                "type": "vmess",
-                "server": "saas.sin.fan",
-                "server_port": 443,
-                "uuid": "662d58c6-6ba9-446b-9be5-8b77052940e8",
-                "security": "none",
-                "alter_id": 0,
-                "tls": {
-                  "enabled": true,
-                  "server_name": "host-ship.blibli.kdns.fr",
-                  "utls": { "enabled": true, "fingerprint": "chrome" }
-                },
-                "transport": {
-                  "type": "ws",
-                  "path": "/vmess-argo",
-                  "headers": {
-                    "Host": "host-ship.blibli.kdns.fr"
+          # 1. 动态生成 sing-box 配置文件
+          python - << 'EOF'
+          import os, sys, json, urllib.parse, base64
+
+          raw_input = (os.environ.get("SINGBOX_CONFIG") or os.environ.get("PROXY_NODE") or "").strip()
+          if not raw_input:
+              print("::error::未检测到代理配置！请在仓库 Settings -> Secrets and variables -> Actions 中添加 SINGBOX_CONFIG 或 PROXY_NODE。")
+              print("::notice::支持直接填入 tuic:// / hy2:// / vless:// / vmess:// 等节点链接，或者 sing-box 完整配置 JSON。")
+              sys.exit(1)
+
+          config = None
+
+          # 尝试以 JSON 解析
+          if raw_input.startswith("{"):
+              try:
+                  data = json.loads(raw_input)
+                  if "outbounds" in data:
+                      config = data
+                      has_socks = any(ib.get("type") == "socks" and ib.get("listen_port") == 1080 for ib in config.get("inbounds", []))
+                      if not has_socks:
+                          config.setdefault("inbounds", []).append({
+                              "type": "socks",
+                              "listen": "127.0.0.1",
+                              "listen_port": 1080
+                          })
+                  elif "type" in data:
+                      config = {
+                          "log": {"level": "info"},
+                          "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": 1080}],
+                          "outbounds": [data]
+                      }
+              except Exception as e:
+                  print(f"JSON 解析失败，尝试按 URI 解析: {e}")
+
+          # 尝试解析节点链接
+          if not config:
+              parsed = urllib.parse.urlparse(raw_input)
+              scheme = parsed.scheme.lower()
+              qs = urllib.parse.parse_qs(parsed.query)
+              outbound = None
+
+              if scheme == "tuic":
+                  alpn = qs.get("alpn", ["h3"])[0].split(",")
+                  outbound = {
+                      "type": "tuic",
+                      "tag": "tuic-out",
+                      "server": parsed.hostname,
+                      "server_port": parsed.port or 443,
+                      "uuid": parsed.username or "",
+                      "password": parsed.password or parsed.username or "",
+                      "congestion_control": qs.get("congestion_control", ["bbr"])[0],
+                      "udp_relay_mode": qs.get("udp_relay_mode", ["native"])[0],
+                      "tls": {
+                          "enabled": True,
+                          "server_name": qs.get("sni", [parsed.hostname])[0],
+                          "alpn": [a.strip() for a in alpn if a.strip()],
+                          "insecure": qs.get("allow_insecure", ["0"])[0] in ("1", "true", "True")
+                      }
                   }
-                }
+              elif scheme in ("hysteria2", "hy2"):
+                  outbound = {
+                      "type": "hysteria2",
+                      "tag": "hy2-out",
+                      "server": parsed.hostname,
+                      "server_port": parsed.port or 443,
+                      "password": parsed.password or parsed.username or "",
+                      "tls": {
+                          "enabled": True,
+                          "server_name": qs.get("sni", [parsed.hostname])[0],
+                          "insecure": qs.get("insecure", qs.get("allow_insecure", ["0"]))[0] in ("1", "true", "True")
+                      }
+                  }
+              elif scheme == "vless":
+                  flow = qs.get("flow", [""])[0]
+                  security = qs.get("security", ["none"])[0]
+                  outbound = {
+                      "type": "vless",
+                      "tag": "vless-out",
+                      "server": parsed.hostname,
+                      "server_port": parsed.port or 443,
+                      "uuid": parsed.username or "",
+                      "flow": flow if flow else None,
+                      "tls": {
+                          "enabled": security in ("tls", "reality"),
+                          "server_name": qs.get("sni", [parsed.hostname])[0],
+                          "insecure": qs.get("allow_insecure", ["0"])[0] in ("1", "true", "True")
+                      } if security in ("tls", "reality") else None
+                  }
+                  if outbound.get("tls") is None:
+                      del outbound["tls"]
+                  if outbound.get("flow") is None:
+                      del outbound["flow"]
+              elif scheme == "vmess":
+                  b64_str = raw_input[8:]
+                  # 补齐 base64 padding
+                  b64_str += "=" * ((4 - len(b64_str) % 4) % 4)
+                  v_info = json.loads(base64.b64decode(b64_str).decode("utf-8"))
+                  outbound = {
+                      "type": "vmess",
+                      "tag": "vmess-out",
+                      "server": v_info.get("add", ""),
+                      "server_port": int(v_info.get("port", 443)),
+                      "uuid": v_info.get("id", ""),
+                      "security": v_info.get("scy", "auto"),
+                      "alter_id": int(v_info.get("aid", 0)),
+                  }
+                  if v_info.get("tls") == "tls":
+                      outbound["tls"] = {
+                          "enabled": True,
+                          "server_name": v_info.get("sni") or v_info.get("host") or v_info.get("add")
+                      }
+                  if v_info.get("net") == "ws":
+                      outbound["transport"] = {
+                          "type": "ws",
+                          "path": v_info.get("path", "/"),
+                          "headers": {"Host": v_info.get("host", "")}
+                      }
+              elif scheme in ("socks", "socks5"):
+                  outbound = {
+                      "type": "socks",
+                      "tag": "socks-out",
+                      "server": parsed.hostname,
+                      "server_port": parsed.port or 1080,
+                      "username": parsed.username or "",
+                      "password": parsed.password or ""
+                  }
+              else:
+                  print(f"::error::暂不支持解析该协议 scheme: {scheme}，建议直接提供 sing-box 完整 JSON。")
+                  sys.exit(1)
+
+              config = {
+                  "log": {"level": "info"},
+                  "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": 1080}],
+                  "outbounds": [outbound]
               }
-            ]
-          }
+
+          with open("/tmp/sb-config.json", "w", encoding="utf-8") as f:
+              json.dump(config, f, indent=2, ensure_ascii=False)
+          print("✅ sing-box 配置文件已成功生成！")
           EOF
-          # 同一步骤里启动代理并跑脚本，避免跨步骤进程被回收
+
+          # 2. 启动 sing-box 后台服务
           setsid /tmp/sing-box run -c /tmp/sb-config.json > /tmp/sb.log 2>&1 &
-          sleep 8
-          echo "=== proxy test ==="
-          curl -s --socks5-hostname 127.0.0.1:1080 https://httpbin.org/ip --max-time 15 || { echo "❌ 代理连接失败"; cat /tmp/sb.log; exit 1; }
-          python -u private-scripts/hnhost/hnhost_renew.py
+          sleep 6
+
+          # 3. 连通性测试
+          echo "=== 正在检测代理连通性 ==="
+          PROXY_OK=0
+          for i in 1 2 3; do
+            IP=$(curl -s --socks5-hostname 127.0.0.1:1080 --max-time 10 https://api.ipify.org 2>/dev/null ||                  curl -s --socks5-hostname 127.0.0.1:1080 --max-time 10 https://httpbin.org/ip 2>/dev/null || true)
+            if [ -n "$IP" ]; then
+              echo "✅ 代理连接成功！出口响应: $IP"
+              PROXY_OK=1
+              break
+            fi
+            echo "第 $i 次尝试超时，等待 2 秒重试..."
+            sleep 2
+          done
+
+          if [ $PROXY_OK -eq 0 ]; then
+            echo "❌ 代理连接失败！以下为 sing-box 运行日志："
+            cat /tmp/sb.log
+            exit 1
+          fi
+
+          # 4. 执行业务逻辑
+          if [ "$TEST_PROXY_ONLY" = "true" ]; then
+            echo "💡 提示：当前为仅测试代理模式，已跳过续期脚本执行。"
+          else
+            echo "🚀 正在启动 HNHost 自动续期任务..."
+            python -u private-scripts/hnhost/hnhost_renew.py
+          fi
 
       - name: 清理旧工作流运行记录（仅保留当前 run）
         if: always()
@@ -88,30 +235,22 @@ jobs:
         run: |
           REPO="${{ github.repository }}"
           THIS_RUN="${{ github.run_id }}"
-          # 仅清理当前 workflow 的历史运行
           WF_ID="${{ github.workflow_id }}"
 
           DELETED=0
-          KEPT=0
-          PAGE=1
           while true; do
-            IDS=$(gh api "repos/$REPO/actions/runs?per_page=100&page=$PAGE&workflow_id=$WF_ID" \
-                    --jq '.workflow_runs[].id' 2>/dev/null)
+            IDS=$(gh api "repos/$REPO/actions/runs?per_page=100&workflow_id=$WF_ID"                     --jq ".workflow_runs[] | select(.id != $THIS_RUN) | .id" 2>/dev/null || true)
             [ -z "$IDS" ] && break
+            BATCH_DELETED=0
             for id in $IDS; do
-              if [ "$id" = "$THIS_RUN" ]; then
-                KEPT=$((KEPT + 1))
-                echo "保留: $id"
+              if gh api "repos/$REPO/actions/runs/$id" -X DELETE >/dev/null 2>&1; then
+                DELETED=$((DELETED + 1))
+                BATCH_DELETED=$((BATCH_DELETED + 1))
               else
-                if gh api "repos/$REPO/actions/runs/$id" -X DELETE >/dev/null 2>&1; then
-                  DELETED=$((DELETED + 1))
-                else
-                  echo "删除失败（可能仍在运行）: $id"
-                fi
+                echo "删除跳过或失败（可能仍在运行中）: $id"
               fi
             done
-            PAGE=$((PAGE + 1))
-            [ $PAGE -gt 10 ] && break
+            [ $BATCH_DELETED -eq 0 ] && break
           done
 
-          echo "✅ 清理完成: 保留 $KEPT 条，删除 $DELETED 条"
+          echo "✅ 清理完成: 成功删除 $DELETED 条历史记录"
