@@ -61,29 +61,56 @@ jobs:
 
           raw_input = (os.environ.get("SINGBOX_CONFIG") or os.environ.get("PROXY_NODE") or "").strip()
           if not raw_input:
-              print("::error::未检测到代理配置！请在仓库 Settings -> Secrets and variables -> Actions 中添加 SINGBOX_CONFIG 或 PROXY_NODE。")
-              print("::notice::支持直接填入 tuic:// / hy2:// / vless:// / vmess:// 等节点链接，或者 sing-box 完整配置 JSON。")
+              print("::error::未检测到代理配置！请在仓库 Settings -> Secrets and variables -> Actions 中添加 PROXY_NODE 或 SINGBOX_CONFIG。")
+              print("::notice::支持填入 vless:// (含 WebSocket/Argo/Reality) / trojan:// / vmess:// / tuic:// / hy2:// / ss:// 等节点链接，或者 sing-box 完整配置 JSON。")
               sys.exit(1)
+
+          # 如果是 HTTP/HTTPS 订阅链接，尝试拉取
+          if (raw_input.startswith("http://") or raw_input.startswith("https://")) and not raw_input.endswith(".json"):
+              try:
+                  import urllib.request
+                  req = urllib.request.Request(raw_input, headers={"User-Agent": "v2rayng/1.8.0"})
+                  with urllib.request.urlopen(req, timeout=10) as resp:
+                      content = resp.read().decode("utf-8").strip()
+                      if content:
+                          raw_input = content
+              except Exception as e:
+                  print(f"尝试拉取订阅链接失败: {e}")
+
+          # 如果是 Base64 编码的订阅内容（不以 { 开头且不含 ://）
+          if not raw_input.startswith("{") and "://" not in raw_input and len(raw_input) > 20:
+              try:
+                  pad = raw_input + "=" * ((4 - len(raw_input) % 4) % 4)
+                  decoded = base64.b64decode(pad).decode("utf-8").strip()
+                  if "://" in decoded:
+                      raw_input = decoded
+              except Exception:
+                  pass
+
+          # 如果是多行，提取第一个有效节点行
+          lines = [line.strip() for line in raw_input.splitlines() if line.strip() and not line.strip().startswith("#")]
+          node_input = lines[0] if lines else raw_input
 
           config = None
 
           # 尝试以 JSON 解析
-          if raw_input.startswith("{"):
+          if node_input.startswith("{"):
               try:
-                  data = json.loads(raw_input)
+                  data = json.loads(node_input)
                   if "outbounds" in data:
                       config = data
                       has_socks = any(ib.get("type") == "socks" and ib.get("listen_port") == 1080 for ib in config.get("inbounds", []))
                       if not has_socks:
                           config.setdefault("inbounds", []).append({
                               "type": "socks",
+                              "tag": "socks-in",
                               "listen": "127.0.0.1",
                               "listen_port": 1080
                           })
                   elif "type" in data:
                       config = {
                           "log": {"level": "info"},
-                          "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": 1080}],
+                          "inbounds": [{"type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": 1080}],
                           "outbounds": [data]
                       }
               except Exception as e:
@@ -91,12 +118,111 @@ jobs:
 
           # 尝试解析节点链接
           if not config:
-              parsed = urllib.parse.urlparse(raw_input)
+              parsed = urllib.parse.urlparse(node_input)
               scheme = parsed.scheme.lower()
               qs = urllib.parse.parse_qs(parsed.query)
               outbound = None
 
-              if scheme == "tuic":
+              if scheme == "vless":
+                  flow = qs.get("flow", [""])[0]
+                  security = qs.get("security", ["none"])[0].lower()
+                  pbk = qs.get("pbk", [""])[0]
+                  sid = qs.get("sid", [""])[0]
+                  sni = qs.get("sni", [qs.get("host", [parsed.hostname])])[0]
+                  transport_type = qs.get("type", qs.get("net", [""]))[0].lower()
+                  host = qs.get("host", [sni])[0]
+                  path = qs.get("path", ["/"])[0]
+                  if not path.startswith("/"):
+                      path = "/" + path
+
+                  outbound = {
+                      "type": "vless",
+                      "tag": "vless-out",
+                      "server": parsed.hostname,
+                      "server_port": parsed.port or 443,
+                      "uuid": parsed.username or "",
+                  }
+                  if flow:
+                      outbound["flow"] = flow
+
+                  if security == "reality" or pbk:
+                      outbound["tls"] = {
+                          "enabled": True,
+                          "server_name": sni,
+                          "reality": {
+                              "enabled": True,
+                              "public_key": pbk,
+                              "short_id": sid
+                          }
+                      }
+                  elif security in ("tls", "ssl") or qs.get("tls", ["0"])[0] in ("1", "tls", "true") or parsed.port == 443:
+                      outbound["tls"] = {
+                          "enabled": True,
+                          "server_name": sni,
+                          "insecure": qs.get("allow_insecure", qs.get("insecure", ["0"]))[0] in ("1", "true", "True")
+                      }
+
+                  if transport_type in ("ws", "websocket"):
+                      outbound["transport"] = {
+                          "type": "ws",
+                          "path": path,
+                          "headers": {"Host": host} if host else {}
+                      }
+                  elif transport_type == "grpc":
+                      service_name = qs.get("serviceName", qs.get("service_name", [""]))[0]
+                      outbound["transport"] = {
+                          "type": "grpc",
+                          "service_name": service_name
+                      }
+
+              elif scheme == "trojan":
+                  sni = qs.get("sni", [qs.get("host", [parsed.hostname])])[0]
+                  transport_type = qs.get("type", qs.get("net", [""]))[0].lower()
+                  host = qs.get("host", [sni])[0]
+                  path = qs.get("path", ["/"])[0]
+                  if not path.startswith("/"):
+                      path = "/" + path
+
+                  outbound = {
+                      "type": "trojan",
+                      "tag": "trojan-out",
+                      "server": parsed.hostname,
+                      "server_port": parsed.port or 443,
+                      "password": parsed.password or parsed.username or "",
+                      "tls": {
+                          "enabled": True,
+                          "server_name": sni,
+                          "insecure": qs.get("allow_insecure", qs.get("insecure", ["0"]))[0] in ("1", "true", "True")
+                      }
+                  }
+                  if transport_type in ("ws", "websocket"):
+                      outbound["transport"] = {
+                          "type": "ws",
+                          "path": path,
+                          "headers": {"Host": host} if host else {}
+                      }
+                  elif transport_type == "grpc":
+                      service_name = qs.get("serviceName", qs.get("service_name", [""]))[0]
+                      outbound["transport"] = {
+                          "type": "grpc",
+                          "service_name": service_name
+                      }
+
+              elif scheme in ("hysteria2", "hy2"):
+                  outbound = {
+                      "type": "hysteria2",
+                      "tag": "hy2-out",
+                      "server": parsed.hostname,
+                      "server_port": parsed.port or 443,
+                      "password": parsed.password or parsed.username or "",
+                      "tls": {
+                          "enabled": True,
+                          "server_name": qs.get("sni", [parsed.hostname])[0],
+                          "insecure": qs.get("insecure", qs.get("allow_insecure", ["0"]))[0] in ("1", "true", "True")
+                      }
+                  }
+
+              elif scheme == "tuic":
                   alpn = qs.get("alpn", ["h3"])[0].split(",")
                   outbound = {
                       "type": "tuic",
@@ -114,42 +240,9 @@ jobs:
                           "insecure": qs.get("allow_insecure", ["0"])[0] in ("1", "true", "True")
                       }
                   }
-              elif scheme in ("hysteria2", "hy2"):
-                  outbound = {
-                      "type": "hysteria2",
-                      "tag": "hy2-out",
-                      "server": parsed.hostname,
-                      "server_port": parsed.port or 443,
-                      "password": parsed.password or parsed.username or "",
-                      "tls": {
-                          "enabled": True,
-                          "server_name": qs.get("sni", [parsed.hostname])[0],
-                          "insecure": qs.get("insecure", qs.get("allow_insecure", ["0"]))[0] in ("1", "true", "True")
-                      }
-                  }
-              elif scheme == "vless":
-                  flow = qs.get("flow", [""])[0]
-                  security = qs.get("security", ["none"])[0]
-                  outbound = {
-                      "type": "vless",
-                      "tag": "vless-out",
-                      "server": parsed.hostname,
-                      "server_port": parsed.port or 443,
-                      "uuid": parsed.username or "",
-                      "flow": flow if flow else None,
-                      "tls": {
-                          "enabled": security in ("tls", "reality"),
-                          "server_name": qs.get("sni", [parsed.hostname])[0],
-                          "insecure": qs.get("allow_insecure", ["0"])[0] in ("1", "true", "True")
-                      } if security in ("tls", "reality") else None
-                  }
-                  if outbound.get("tls") is None:
-                      del outbound["tls"]
-                  if outbound.get("flow") is None:
-                      del outbound["flow"]
+
               elif scheme == "vmess":
-                  b64_str = raw_input[8:]
-                  # 补齐 base64 padding
+                  b64_str = node_input[8:].split("#")[0]
                   b64_str += "=" * ((4 - len(b64_str) % 4) % 4)
                   v_info = json.loads(base64.b64decode(b64_str).decode("utf-8"))
                   outbound = {
@@ -161,17 +254,18 @@ jobs:
                       "security": v_info.get("scy", "auto"),
                       "alter_id": int(v_info.get("aid", 0)),
                   }
-                  if v_info.get("tls") == "tls":
+                  if v_info.get("tls") in ("tls", "true", "1") or int(v_info.get("port", 443)) == 443:
                       outbound["tls"] = {
                           "enabled": True,
                           "server_name": v_info.get("sni") or v_info.get("host") or v_info.get("add")
                       }
-                  if v_info.get("net") == "ws":
+                  if v_info.get("net") in ("ws", "websocket"):
                       outbound["transport"] = {
                           "type": "ws",
                           "path": v_info.get("path", "/"),
                           "headers": {"Host": v_info.get("host", "")}
                       }
+
               elif scheme in ("socks", "socks5"):
                   outbound = {
                       "type": "socks",
@@ -181,13 +275,37 @@ jobs:
                       "username": parsed.username or "",
                       "password": parsed.password or ""
                   }
+
+              elif scheme == "ss":
+                  if "@" in node_input[5:]:
+                      user_part, host_part = node_input[5:].split("@", 1)
+                      user_part += "=" * ((4 - len(user_part) % 4) % 4)
+                      dec = base64.b64decode(user_part).decode("utf-8")
+                      method, password = dec.split(":", 1)
+                      host, port = host_part.split("#")[0].split(":")
+                  else:
+                      b64_part = node_input[5:].split("#")[0]
+                      b64_part += "=" * ((4 - len(b64_part) % 4) % 4)
+                      dec = base64.b64decode(b64_part).decode("utf-8")
+                      cred, host_port = dec.split("@", 1)
+                      method, password = cred.split(":", 1)
+                      host, port = host_port.split(":")
+                  outbound = {
+                      "type": "shadowsocks",
+                      "tag": "ss-out",
+                      "server": host,
+                      "server_port": int(port),
+                      "method": method,
+                      "password": password
+                  }
+
               else:
-                  print(f"::error::暂不支持解析该协议 scheme: {scheme}，建议直接提供 sing-box 完整 JSON。")
+                  print(f"::error::暂不支持解析该协议 scheme: {scheme}，建议提供 sing-box 完整配置 JSON。")
                   sys.exit(1)
 
               config = {
                   "log": {"level": "info"},
-                  "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": 1080}],
+                  "inbounds": [{"type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": 1080}],
                   "outbounds": [outbound]
               }
 
@@ -196,15 +314,25 @@ jobs:
           print("✅ sing-box 配置文件已成功生成！")
           EOF
 
-          # 2. 启动 sing-box 后台服务
-          setsid /tmp/sing-box run -c /tmp/sb-config.json > /tmp/sb.log 2>&1 &
-          sleep 6
+          # 2. 校验配置格式
+          /tmp/sing-box check -c /tmp/sb-config.json
 
-          # 3. 连通性测试
+          # 3. 启动 sing-box 后台服务
+          setsid /tmp/sing-box run -c /tmp/sb-config.json > /tmp/sb.log 2>&1 &
+          sleep 3
+
+          # 检查 sing-box 是否存活
+          if ! pgrep -f sing-box >/dev/null; then
+            echo "❌ sing-box 启动后立即退出，日志内容："
+            cat /tmp/sb.log
+            exit 1
+          fi
+
+          # 4. 连通性测试
           echo "=== 正在检测代理连通性 ==="
           PROXY_OK=0
           for i in 1 2 3; do
-            IP=$(curl -s --socks5-hostname 127.0.0.1:1080 --max-time 10 https://api.ipify.org 2>/dev/null ||                  curl -s --socks5-hostname 127.0.0.1:1080 --max-time 10 https://httpbin.org/ip 2>/dev/null || true)
+            IP=$(curl -s --socks5-hostname 127.0.0.1:1080 --connect-timeout 8 --max-time 15 https://api.ipify.org 2>/dev/null ||                  curl -s --socks5-hostname 127.0.0.1:1080 --connect-timeout 8 --max-time 15 https://httpbin.org/ip 2>/dev/null || true)
             if [ -n "$IP" ]; then
               echo "✅ 代理连接成功！出口响应: $IP"
               PROXY_OK=1
@@ -215,14 +343,14 @@ jobs:
           done
 
           if [ $PROXY_OK -eq 0 ]; then
-            echo "❌ 代理连接失败！以下为 sing-box 运行日志："
+            echo "❌ 代理连接超时或失败！以下为 sing-box 运行日志："
             cat /tmp/sb.log
             exit 1
           fi
 
-          # 4. 执行业务逻辑
+          # 5. 执行业务逻辑
           if [ "$TEST_PROXY_ONLY" = "true" ]; then
-            echo "💡 提示：当前为仅测试代理模式，已跳过续期脚本执行。"
+            echo "💡 提示：当前为仅测试代理模式，代理连通性测试已通过，已跳过续期脚本执行。"
           else
             echo "🚀 正在启动 HNHost 自动续期任务..."
             python -u private-scripts/hnhost/hnhost_renew.py
