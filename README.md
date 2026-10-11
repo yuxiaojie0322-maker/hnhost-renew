@@ -21,46 +21,6 @@
 
 你可以直接在 Secret 中任选以下任意一种格式填入：
 
-#### 格式 1：直接粘贴节点 URI 链接（推荐，最简便）
-```text
-tuic://4c6d0929-9845-4d4e-b467-eba64b19b7d4:4c6d0929-9845-4d4e-b467-eba64b19b7d4@35.212.241.85:39168?sni=www.bing.com&alpn=h3&congestion_control=bbr&udp_relay_mode=native&allow_insecure=1#GCP(TUIC)-1-2-AE
-```
-
-#### 格式 2：sing-box 完整 JSON 配置
-```json
-{
-  "log": {
-    "level": "info"
-  },
-  "inbounds": [
-    {
-      "type": "socks",
-      "listen": "127.0.0.1",
-      "listen_port": 1080
-    }
-  ],
-  "outbounds": [
-    {
-      "type": "tuic",
-      "tag": "tuic-out",
-      "server": "35.212.241.85",
-      "server_port": 39168,
-      "uuid": "4c6d0929-9845-4d4e-b467-eba64b19b7d4",
-      "password": "4c6d0929-9845-4d4e-b467-eba64b19b7d4",
-      "congestion_control": "bbr",
-      "udp_relay_mode": "native",
-      "tls": {
-        "enabled": true,
-        "server_name": "www.bing.com",
-        "alpn": [
-          "h3"
-        ],
-        "insecure": true
-      }
-    }
-  ]
-}
-```
 
 ---
 
