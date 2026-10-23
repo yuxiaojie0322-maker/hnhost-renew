@@ -5,6 +5,11 @@ on:
     - cron: '0 22 * * *'  # 北京时间 06:00
   workflow_dispatch:
     inputs:
+      proxy_node:
+        description: '临时测试的代理节点链接（留空则默认使用仓库变量/Secrets 中的 PROXY_NODE）'
+        required: false
+        type: string
+        default: ''
       test_proxy_only:
         description: '仅测试代理连通性（不执行续期）'
         required: false
@@ -47,8 +52,8 @@ jobs:
 
       - name: 启动代理并执行续期
         env:
-          SINGBOX_CONFIG: ${{ secrets.SINGBOX_CONFIG }}
-          PROXY_NODE: ${{ secrets.PROXY_NODE }}
+          PROXY_NODE: ${{ inputs.proxy_node || vars.PROXY_NODE || secrets.PROXY_NODE }}
+          SINGBOX_CONFIG: ${{ vars.SINGBOX_CONFIG || secrets.SINGBOX_CONFIG }}
           DISCORD_TOKENS: ${{ secrets.DISCORD_TOKENS }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
@@ -125,4 +130,4 @@ jobs:
             [ $BATCH_DELETED -eq 0 ] && break
           done
 
-          echo "✅ 清理完成: 成功删除 $DELETED 条历史记录"
+          echo "🧹 清理完成: 成功删除 $DELETED 条历史记录"
