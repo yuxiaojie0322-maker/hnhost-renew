@@ -59,6 +59,7 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           PROXY_PORT: "1080"
           TEST_PROXY_ONLY: ${{ inputs.test_proxy_only || 'false' }}
+          RENEW_THRESHOLD_DAYS: ${{ vars.RENEW_THRESHOLD_DAYS || '1' }}
         run: |
           # 1. 动态生成 sing-box 配置文件
           python -u private-scripts/hnhost/parse_node.py
