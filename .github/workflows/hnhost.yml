@@ -73,8 +73,7 @@ jobs:
 
           # 检查 sing-box 是否存活
           if ! pgrep -f sing-box >/dev/null; then
-            echo "❌ sing-box 启动后立即退出，日志内容："
-            cat /tmp/sb.log
+            echo "❌ sing-box 启动后立即退出，请检查节点配置"
             exit 1
           fi
 
@@ -84,7 +83,8 @@ jobs:
           for i in 1 2 3; do
             IP=$(curl -s --socks5-hostname 127.0.0.1:1080 --connect-timeout 8 --max-time 15 https://api.ipify.org 2>/dev/null ||                  curl -s --socks5-hostname 127.0.0.1:1080 --connect-timeout 8 --max-time 15 https://httpbin.org/ip 2>/dev/null || true)
             if [ -n "$IP" ]; then
-              echo "✅ 代理连接成功！出口响应: $IP"
+              echo "::add-mask::$IP"
+            echo "✅ 代理连接成功！出口响应正常"
               PROXY_OK=1
               break
             fi
@@ -93,8 +93,7 @@ jobs:
           done
 
           if [ $PROXY_OK -eq 0 ]; then
-            echo "❌ 代理连接超时或失败！以下为 sing-box 运行日志："
-            cat /tmp/sb.log
+            echo "❌ 代理连接超时或失败！请检查节点配置"
             exit 1
           fi
 
