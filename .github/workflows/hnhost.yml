@@ -1,8 +1,7 @@
 name: HNHost 自动续期
 
 on:
-  schedule:
-    - cron: '0 22 * * *'  # 北京时间 06:00
+  # 已改为外部定时触发（如白虎面板北京时间 06:00 调用 workflow_dispatch API）
   workflow_dispatch:
     inputs:
       proxy_node:

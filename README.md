@@ -42,6 +42,32 @@
 
 ---
 
+## ⏰ 外部定时触发（白虎面板）
+
+为避免 GitHub Actions 自带 `schedule` 定时任务延迟或跳过，工作流已移除内置 `schedule`，改为由**白虎面板**等外部调度器每天 **北京时间 06:00** 通过 `workflow_dispatch` API 触发。
+
+### 白虎面板配置步骤
+
+1. **准备 GitHub Token**：
+   - 前往 GitHub **Settings -> Developer settings -> Personal access tokens** 生成 Token（Classic Token 勾选 `workflow` 权限；Fine-grained Token 授予本仓库 `Actions: Read and write` 权限）。
+2. **白虎面板添加环境变量**：
+   - 变量名：`GH_PAT`
+   - 变量值：你的 GitHub Token
+3. **白虎面板新建定时任务**：
+   - **任务名称**：`HNHost 自动续期`
+   - **定时规则（Cron）**：`0 6 * * *`（若面板使用 6 位含秒表达式，请填写 `0 0 6 * * *`，并确保面板容器时区为 `Asia/Shanghai`）
+   - **执行命令**（二选一）：
+     - **方式 A（拉取仓库脚本后执行）**：
+       ```bash
+       bash baihu_trigger.sh
+       ```
+     - **方式 B（免拉取仓库，直接单行命令触发）**：
+       ```bash
+       curl -fsSL -X POST "https://api.github.com/repos/yuxiaojie0322-maker/hnhost-renew/actions/workflows/hnhost.yml/dispatches" -H "Accept: application/vnd.github+json" -H "Authorization: Bearer ${GH_PAT}" -H "X-GitHub-Api-Version: 2022-11-28" -d '{"ref":"main"}'
+       ```
+
+---
+
 ## 🚀 手动测试与快速换节点
 
 1. 打开本仓库的 **Actions** 页面；
